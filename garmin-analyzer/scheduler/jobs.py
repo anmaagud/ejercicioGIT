@@ -18,6 +18,7 @@ import threading
 import time
 from datetime import date
 
+from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
@@ -324,6 +325,47 @@ def create_scheduler(jobs_config: dict, cfg) -> BlockingScheduler:
         name="Reporte semanal de entrenamiento",
         max_instances=1,
         misfire_grace_time=3600,  # 1 hora de gracia si el bot estaba apagado
+    )
+
+    return scheduler
+
+
+def create_background_scheduler(jobs_config: dict, cfg) -> BackgroundScheduler:
+    """
+    Crea un BackgroundScheduler (corre en hilo separado).
+    Usado cuando el Telegram bot polling es el loop principal.
+    """
+    scheduler = BackgroundScheduler(timezone=cfg.timezone)
+
+    scheduler.add_job(
+        func=check_for_new_activities,
+        trigger=IntervalTrigger(minutes=cfg.check_interval_minutes),
+        kwargs=jobs_config,
+        id="check_activities",
+        name="Verificar nuevas actividades Garmin",
+        max_instances=1,
+        misfire_grace_time=120,
+    )
+
+    weekly_kwargs = {
+        k: v for k, v in jobs_config.items()
+        if k in ("state_manager", "coach_analyzer",
+                  "telegram_notifier", "whatsapp_notifier", "cfg")
+    }
+
+    scheduler.add_job(
+        func=send_weekly_report,
+        trigger=CronTrigger(
+            day_of_week=cfg.weekly_report_day,
+            hour=cfg.weekly_report_hour,
+            minute=cfg.weekly_report_minute,
+            timezone=cfg.timezone,
+        ),
+        kwargs=weekly_kwargs,
+        id="weekly_report",
+        name="Reporte semanal de entrenamiento",
+        max_instances=1,
+        misfire_grace_time=3600,
     )
 
     return scheduler
