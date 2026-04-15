@@ -14,13 +14,15 @@ from utils.logger import setup_logger
 
 logger = setup_logger("garmin_client")
 
-TOKEN_STORE = Path.home() / ".garminconnect"
+# Ruta por defecto (local). En Railway se sobreescribe con GARMIN_TOKEN_STORE=/app/data/garmin_tokens
+_DEFAULT_TOKEN_STORE = Path.home() / ".garminconnect"
 
 
 class GarminClient:
-    def __init__(self, email: str, password: str):
+    def __init__(self, email: str, password: str, token_store: Path = _DEFAULT_TOKEN_STORE):
         self.email = email
         self.password = password
+        self.token_store = token_store
         self._client = None
 
     def _authenticate(self):
@@ -33,17 +35,17 @@ class GarminClient:
             )
 
         client = Garmin(self.email, self.password)
-        TOKEN_STORE.mkdir(mode=0o700, parents=True, exist_ok=True)
-        token_file = TOKEN_STORE / "garmin_tokens.json"
+        self.token_store.mkdir(mode=0o700, parents=True, exist_ok=True)
+        token_file = self.token_store / "garmin_tokens.json"
 
         try:
-            client.login(str(TOKEN_STORE))
+            client.login(str(self.token_store))
             logger.info("Sesión Garmin restaurada desde tokens guardados")
         except FileNotFoundError:
             logger.info("Primera autenticación con Garmin Connect...")
             client.login()
             try:
-                client.garth.dump(str(TOKEN_STORE))
+                client.garth.dump(str(self.token_store))
                 token_file.chmod(0o600)
                 logger.info(f"Tokens guardados en {TOKEN_STORE}")
             except Exception as e:
@@ -52,7 +54,7 @@ class GarminClient:
             logger.info("Tokens expirados, re-autenticando...")
             client.login()
             try:
-                client.garth.dump(str(TOKEN_STORE))
+                client.garth.dump(str(self.token_store))
             except Exception as e:
                 logger.warning(f"No se pudieron guardar los tokens renovados: {e}")
 

@@ -44,7 +44,7 @@ def build_dependencies(cfg: AppConfig) -> dict:
     from notifications.whatsapp_client import WhatsAppNotifier
     from storage.state_manager import StateManager
 
-    garmin_client = GarminClient(cfg.garmin_email, cfg.garmin_password)
+    garmin_client = GarminClient(cfg.garmin_email, cfg.garmin_password, cfg.garmin_token_store)
     data_extractor = DataExtractor()
     coach_analyzer = CoachAnalyzer(cfg.anthropic_api_key, cfg.claude_model)
     telegram_notifier = TelegramNotifier(cfg.telegram_bot_token, cfg.telegram_chat_id)

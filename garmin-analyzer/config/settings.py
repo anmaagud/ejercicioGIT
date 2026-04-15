@@ -1,6 +1,7 @@
 """
 Configuración centralizada de la aplicación.
-Carga variables de entorno desde .env y las expone como un objeto tipado.
+Carga variables de entorno desde .env (desarrollo local) o del entorno del proceso
+(Railway, Docker, etc.). Las variables del proceso tienen prioridad sobre .env.
 """
 import os
 from dataclasses import dataclass
@@ -8,7 +9,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-load_dotenv()
+# override=False: las variables ya inyectadas por Railway/Docker no se sobreescriben
+load_dotenv(override=False)
 
 
 @dataclass(frozen=True)
@@ -16,6 +18,7 @@ class AppConfig:
     # Garmin Connect
     garmin_email: str
     garmin_password: str
+    garmin_token_store: Path  # Dónde guardar los tokens OAuth de Garmin
 
     # Claude AI
     anthropic_api_key: str
@@ -60,9 +63,15 @@ class AppConfig:
 
         whatsapp_enabled = os.getenv("WHATSAPP_ENABLED", "false").lower() == "true"
 
+        # En Railway/Docker los tokens van en el volumen persistente (./data/garmin_tokens).
+        # En local van en ~/.garminconnect/ por defecto.
+        default_token_store = str(Path.home() / ".garminconnect")
+        garmin_token_store = Path(os.getenv("GARMIN_TOKEN_STORE", default_token_store))
+
         return cls(
             garmin_email=os.environ["GARMIN_EMAIL"],
             garmin_password=os.environ["GARMIN_PASSWORD"],
+            garmin_token_store=garmin_token_store,
             anthropic_api_key=os.environ["ANTHROPIC_API_KEY"],
             claude_model=os.getenv("CLAUDE_MODEL", "claude-sonnet-4-6"),
             telegram_bot_token=os.environ["TELEGRAM_BOT_TOKEN"],
