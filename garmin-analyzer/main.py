@@ -96,6 +96,80 @@ def verify_connections(deps: dict) -> None:
         sys.exit(1)
 
 
+def _import_apple_health(archivo: str, deps: dict) -> None:
+    """
+    Importa el historial de Apple Health desde export.xml o export.zip.
+    Analiza cada entrenamiento no procesado con Claude y envía los reportes.
+    """
+    from pathlib import Path
+    from apple_health.xml_parser import AppleHealthXMLParser
+
+    path = Path(archivo)
+    if not path.exists():
+        logger.error(f"Archivo no encontrado: {archivo}")
+        return
+
+    logger.info(f"Importando Apple Health desde: {archivo}")
+    deps["telegram_notifier"].send_error_notification(
+        f"📥 Iniciando importación de Apple Health\nArchivo: {path.name}"
+    )
+
+    parser = AppleHealthXMLParser(str(path))
+    actividades = parser.get_activities(limit=50)  # Máximo 50 para no saturar
+
+    if not actividades:
+        logger.info("No se encontraron actividades deportivas en el archivo")
+        deps["telegram_notifier"]._send_raw(
+            "ℹ️ No se encontraron entrenamientos deportivos en el archivo de Apple Health."
+        )
+        return
+
+    logger.info(f"Encontradas {len(actividades)} actividades para procesar")
+    deps["telegram_notifier"]._send_raw(
+        f"🍎 Apple Health: encontrados *{len(actividades)} entrenamientos*\n"
+        f"Analizando cada uno con IA... (puede tardar varios minutos)"
+    )
+
+    state_manager = deps["state_manager"]
+    coach_analyzer = deps["coach_analyzer"]
+    telegram_notifier = deps["telegram_notifier"]
+    whatsapp_notifier = deps.get("whatsapp_notifier")
+    cfg = deps["cfg"]
+
+    procesadas = 0
+    saltadas = 0
+
+    for activity in reversed(actividades):  # Procesar de más antiguo a más reciente
+        if state_manager.is_processed(activity.activity_id):
+            saltadas += 1
+            continue
+
+        try:
+            analysis = coach_analyzer.analyze_workout(activity)
+            telegram_notifier.send_workout_report(activity, analysis)
+
+            if cfg.whatsapp_enabled and whatsapp_notifier:
+                whatsapp_notifier.send_workout_report(activity, analysis)
+
+            state_manager.mark_processed(activity.activity_id, activity)
+            state_manager.store_activity_for_week(activity)
+            procesadas += 1
+
+            import time
+            time.sleep(2)  # Pausa entre actividades para no saturar la API
+
+        except Exception as e:
+            logger.error(f"Error procesando {activity.activity_id}: {e}", exc_info=True)
+
+    telegram_notifier._send_raw(
+        f"✅ *Importación Apple Health completada*\n\n"
+        f"• Analizadas: {procesadas}\n"
+        f"• Ya existían: {saltadas}\n\n"
+        f"Usa /semana para ver el resumen semanal actualizado."
+    )
+    logger.info(f"Importación completada: {procesadas} nuevas, {saltadas} saltadas")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Garmin Training Analyzer — Bot interactivo de entrenamiento"
@@ -109,6 +183,11 @@ def main():
         "--check-now",
         action="store_true",
         help="Verifica Garmin ahora y analiza actividades nuevas, luego sale"
+    )
+    parser.add_argument(
+        "--import-apple-health",
+        metavar="ARCHIVO",
+        help="Importa el historial de Apple Health desde export.xml o export.zip"
     )
     args = parser.parse_args()
 
@@ -140,6 +219,11 @@ def main():
     verify_connections(deps)
 
     from scheduler.jobs import run_backfill, send_weekly_report, check_for_new_activities
+
+    # ── Modo --import-apple-health ──────────────────────────────────────────
+    if args.import_apple_health:
+        _import_apple_health(args.import_apple_health, deps)
+        return
 
     # ── Modo --weekly-now ───────────────────────────────────────────────────
     if args.weekly_now:

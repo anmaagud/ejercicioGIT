@@ -4,6 +4,7 @@ Bot de Telegram interactivo.
 Responsabilidades:
 1. PROACTIVO: Envía reportes automáticos después de cada entrenamiento y el resumen semanal
 2. INTERACTIVO: Responde a comandos del usuario desde el teléfono
+3. APPLE HEALTH: Recibe datos de entrenamientos enviados por el iOS Shortcut
 
 Comandos disponibles:
   /start     → Bienvenida y resumen de capacidades
@@ -12,6 +13,10 @@ Comandos disponibles:
   /semana    → Genera el reporte semanal al instante
   /estado    → Estadísticas del sistema y última actividad
   /ultima    → Reenvía el análisis de la última actividad procesada
+
+Integración Apple Health (iPhone):
+  El iOS Shortcut envía mensajes con el prefijo 🍎ENTRENAMIENTO_APPLE:{json}
+  El bot los detecta, analiza el entrenamiento y responde con el reporte.
 
 Arquitectura:
   - BackgroundScheduler corre en hilo separado (jobs periódicos)
@@ -48,32 +53,37 @@ ACTIVITY_EMOJIS = {
 
 BIENVENIDA = """🏃 *Garmin Training Analyzer*
 
-Soy tu entrenador personal de running con IA. Analizo automáticamente cada entrenamiento tuyo en Garmin Connect y te envío análisis detallados aquí.
+Soy tu entrenador personal de running con IA. Analizo automáticamente tus entrenamientos de Garmin Connect y Apple Health, y te envío análisis detallados aquí.
 
 *Comandos disponibles:*
-/analizar — Verificar ahora si hay entrenamientos nuevos
+/analizar — Verificar ahora si hay entrenamientos nuevos en Garmin
 /semana   — Generar resumen semanal ahora
 /estado   — Ver estadísticas del sistema
 /ultima   — Ver análisis del último entrenamiento
 /ayuda    — Mostrar esta lista
 
-El sistema también funciona automáticamente:
-• Verifica Garmin cada 30 minutos
-• Envía reporte semanal cada domingo a las 08:00"""
+*Fuentes de datos:*
+⌚ Garmin Connect — automático cada 30 min
+🍎 Apple Health — vía iOS Shortcut (al terminar cada entrenamiento)
+
+El reporte semanal incluye entrenamientos de ambas fuentes cada domingo a las 08:00"""
 
 AYUDA = """*Comandos del Bot:*
 
 🔍 /analizar — Busca nuevas actividades en Garmin y analiza las que no hayan sido procesadas
 
-📊 /semana — Genera el reporte semanal completo con análisis, tendencias y recomendaciones para la próxima semana
+📊 /semana — Genera el reporte semanal completo con análisis, tendencias y recomendaciones
 
-📈 /estado — Muestra el estado actual: última actividad procesada, estadísticas de la semana y próxima verificación
+📈 /estado — Muestra el estado actual: última actividad, estadísticas de la semana y configuración
 
 🔄 /ultima — Reenvía el análisis de tu último entrenamiento registrado
 
 ❓ /ayuda — Muestra esta lista de comandos
 
-_El análisis automático ocurre cada 30 minutos y el reporte semanal llega cada domingo a las 08:00_"""
+*Integración Apple Health (iPhone):*
+🍎 Configura el iOS Shortcut para que al terminar un entrenamiento en Apple Watch o Apple Fitness, envíe automáticamente los datos a este bot para analizarlos.
+
+_El análisis automático de Garmin ocurre cada 30 minutos. El reporte semanal llega cada domingo a las 08:00_"""
 
 
 class TelegramNotifier:
@@ -160,7 +170,7 @@ class TelegramNotifier:
     def build_application(self):
         """Construye la Application de python-telegram-bot con todos los handlers."""
         try:
-            from telegram.ext import ApplicationBuilder, CommandHandler
+            from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters
         except ImportError:
             raise ImportError("Instala: pip install python-telegram-bot")
 
@@ -173,6 +183,12 @@ class TelegramNotifier:
         app.add_handler(CommandHandler("semana", self._cmd_semana))
         app.add_handler(CommandHandler("estado", self._cmd_estado))
         app.add_handler(CommandHandler("ultima", self._cmd_ultima))
+
+        # Handler para datos de Apple Health enviados por el iOS Shortcut
+        app.add_handler(MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            self._handle_apple_health_message
+        ))
 
         return app
 
@@ -255,7 +271,82 @@ class TelegramNotifier:
         loop = asyncio.get_event_loop()
         await loop.run_in_executor(self._executor, self._reenviar_ultima_actividad)
 
+    async def _handle_apple_health_message(self, update, context) -> None:
+        """
+        Recibe datos de entrenamiento enviados por el iOS Shortcut de Apple Health.
+        El mensaje debe comenzar con el marcador 🍎ENTRENAMIENTO_APPLE:{json}
+        """
+        if not self._is_authorized(update):
+            return
+
+        text = update.message.text or ""
+
+        from apple_health.data_extractor import is_apple_health_message
+        if not is_apple_health_message(text):
+            # Mensaje de texto normal, no es de Apple Health — ignorar
+            return
+
+        await update.message.reply_text("🍎 Entrenamiento de Apple Health recibido. Analizando...")
+
+        if not self._deps:
+            await update.message.reply_text("⚠️ El sistema aún no está completamente inicializado.")
+            return
+
+        loop = asyncio.get_event_loop()
+        try:
+            await loop.run_in_executor(
+                self._executor,
+                self._process_apple_health_data,
+                text,
+            )
+        except Exception as e:
+            logger.error(f"Error procesando Apple Health data: {e}", exc_info=True)
+            await update.message.reply_text(
+                f"❌ Error analizando el entrenamiento de Apple Health.\n"
+                f"Tipo: {type(e).__name__}\n"
+                f"Detalle: {str(e)[:200]}"
+            )
+
     # ── Lógica de los comandos (sync, se ejecutan en ThreadPoolExecutor) ─────
+
+    def _process_apple_health_data(self, text: str) -> None:
+        """
+        Parsea los datos del iOS Shortcut, analiza con Claude y envía el reporte.
+        Se ejecuta en ThreadPoolExecutor (sync).
+        """
+        from apple_health.data_extractor import extract_from_telegram_message
+
+        deps = self._deps
+        state_manager = deps["state_manager"]
+        coach_analyzer = deps["coach_analyzer"]
+
+        # Parsear los datos del entrenamiento
+        activity = extract_from_telegram_message(text)
+
+        # Verificar si ya fue procesado (idempotencia)
+        if state_manager.is_processed(activity.activity_id):
+            self._send_raw(
+                f"ℹ️ Este entrenamiento ya fue analizado anteriormente.\n"
+                f"Usa /ultima para ver el último análisis."
+            )
+            return
+
+        logger.info(
+            f"Procesando Apple Health: {activity.activity_id} | "
+            f"{activity.activity_type} | {activity.distance_km:.2f}km"
+        )
+
+        # Analizar con Claude
+        analysis = coach_analyzer.analyze_workout(activity)
+
+        # Enviar reporte
+        self.send_workout_report(activity, analysis)
+
+        # Registrar en estado
+        state_manager.mark_processed(activity.activity_id, activity)
+        state_manager.store_activity_for_week(activity)
+
+        logger.info(f"Apple Health actividad {activity.activity_id} procesada y enviada")
 
     def _run_check_activities(self) -> int:
         """Ejecuta el pipeline completo de verificación de actividades."""
